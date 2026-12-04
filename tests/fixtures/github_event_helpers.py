@@ -29,6 +29,7 @@ class GitHubPullRequestEventData:
         merged: Whether the pull request is merged.
         labels: List of label names applied to the pull request.
         repository: The repository in "owner/repo" format.
+        number: The pull request number.
 
     """
 
@@ -42,6 +43,7 @@ class GitHubPullRequestEventData:
     merged: bool = True
     labels: Sequence[str] = field(default_factory=lambda: ["semver-bump"])
     repository: str = "owner/repo"
+    number: int = 1
 
     def to_event_dict(self) -> str:
         """
@@ -57,6 +59,7 @@ class GitHubPullRequestEventData:
 
         event_dict = {
             "pull_request": {
+                "number": self.number,
                 "title": self.title,
                 "body": self.body,
                 "head": {

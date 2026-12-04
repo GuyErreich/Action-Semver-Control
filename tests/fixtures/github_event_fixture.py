@@ -49,6 +49,7 @@ class GitHubEventFixture:
         merged: bool = True,
         labels: list[str] | None = None,
         repository: str = "owner/repo",
+        number: int = 1,
     ) -> None:
         """
         Create a GitHub event environment with the specified parameters.
@@ -64,6 +65,7 @@ class GitHubEventFixture:
             merged: Whether the PR is merged
             labels: A list of labels applied to the PR
             repository: The repository in "owner/repo" format
+            number: The pull request number
         """
         # Set default value for labels
         if labels is None:
@@ -81,6 +83,7 @@ class GitHubEventFixture:
             merged=merged,
             labels=labels,
             repository=repository,
+            number=number,
         )
 
         # Write the event data to a file

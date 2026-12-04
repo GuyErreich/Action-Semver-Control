@@ -35,6 +35,16 @@ logger = logging.getLogger(__package__)
 
 _HTTP_NOT_FOUND = 404
 
+_STACK_TRUNK_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      stack { baseRefName }
+    }
+  }
+}
+"""
+
 
 class GitReleasePr(GitOpsBase):
     """Release PR ownership and discovery."""
@@ -506,9 +516,56 @@ class GitReleasePr(GitOpsBase):
 
             raise
 
+    def get_stack_trunk(
+        self,
+        *,
+        github_token: str,
+        repo_full_name: str,
+        pull_number: int,
+    ) -> str | None:
+        """
+        Return the trunk branch of a stacked pull request.
+
+        GitHub runs workflows against the stack trunk, while ``pull_request.base.ref``
+        stays the immediate parent. The trunk is the branch the stack merges into.
+
+        Args:
+            github_token: Token used to query the GitHub API.
+            repo_full_name: Repository in ``owner/name`` form.
+            pull_number: Pull request number.
+
+        Returns:
+            The stack trunk branch name, or None when the pull request is not stacked
+            or the lookup fails.
+        """
+        owner, _, name = repo_full_name.partition("/")
+        if not owner or not name:
+            logger.warning("Cannot read pull request stack: repository name is malformed")
+            return None
+
+        try:
+            _, data = self._github_client_for(github_token).requester.graphql_query(
+                _STACK_TRUNK_QUERY,
+                {"owner": owner, "name": name, "number": pull_number},
+            )
+        except Exception as err:
+            logger.warning("Could not read pull request stack: %s", err)
+            return None
+
+        pull_request = (data or {}).get("data", {}).get("repository", {}).get("pullRequest")
+        if not isinstance(pull_request, dict):
+            return None
+        stack = pull_request.get("stack")
+        if not isinstance(stack, dict):
+            return None
+        base_ref = stack.get("baseRefName")
+        if not isinstance(base_ref, str) or not base_ref:
+            return None
+        return base_ref
+
     def get_recent_commits(
         self,
-        commit_sha: str,
+        commit_sha: str | None,
         *,
         filter_release_commits: bool = True,
         config: Config | None = None,
@@ -517,9 +574,12 @@ class GitReleasePr(GitOpsBase):
         Get commit messages between the specified commit SHA and HEAD.
 
         This method attempts to fetch the commit SHA from the remote if it doesn't exist locally.
+        When ``commit_sha`` is None, every commit reachable from HEAD is returned. That is the
+        first release on a branch that has no recorded baseline.
 
         Args:
-            commit_sha (str): The base commit SHA to compare against HEAD.
+            commit_sha (str | None): The base commit SHA to compare against HEAD.
+                None collects the whole branch history.
             filter_release_commits (bool): If True, filters out release-related commits.
             config (Config): Configuration object to determine release commit patterns.
 
@@ -531,21 +591,10 @@ class GitReleasePr(GitOpsBase):
 
         """
 
-        logger.info(f"Fetching recent commits between {commit_sha} and HEAD.")
+        revision = self._revision_since(commit_sha)
 
         try:
-            # Check if SHA exists locally
-            self.repo.git.rev_parse(commit_sha)
-        except GitCommandError:
-            logger.warning(f"SHA {commit_sha} not found locally. Attempting to fetch...")
-            try:
-                self.repo.git.fetch("origin", commit_sha, "--depth=1")
-            except GitCommandError as fetch_err:
-                logger.error(f"Failed to fetch missing SHA '{commit_sha}': {fetch_err}")
-                raise RuntimeError(f"Failed to fetch SHA {commit_sha}: {fetch_err}") from fetch_err
-
-        try:
-            commits: list[Commit] = list(self.repo.iter_commits(f"{commit_sha}..HEAD"))
+            commits: list[Commit] = list(self.repo.iter_commits(revision))
             messages: list[str] = [str(commit.message).strip() for commit in reversed(commits)]
 
             if filter_release_commits and config:
@@ -573,6 +622,37 @@ class GitReleasePr(GitOpsBase):
             logger.error(f"Failed to fetch recent commits: {err}")
 
             raise RuntimeError(f"Failed to fetch recent commits: {err}") from err
+
+    def _revision_since(self, commit_sha: str | None) -> str:
+        """
+        Return the git revision that selects changelog commits.
+
+        Args:
+            commit_sha: Exclusive lower bound, or None for the whole history.
+
+        Returns:
+            A revision understood by ``iter_commits``.
+
+        Raises:
+            RuntimeError: If a provided SHA cannot be fetched.
+        """
+        if not commit_sha:
+            logger.info(
+                "No previous release baseline. Collecting every commit reachable from HEAD."
+            )
+            return "HEAD"
+
+        logger.info(f"Fetching recent commits between {commit_sha} and HEAD.")
+        try:
+            self.repo.git.rev_parse(commit_sha)
+        except GitCommandError:
+            logger.warning(f"SHA {commit_sha} not found locally. Attempting to fetch...")
+            try:
+                self.repo.git.fetch("origin", commit_sha, "--depth=1")
+            except GitCommandError as fetch_err:
+                logger.error(f"Failed to fetch missing SHA '{commit_sha}': {fetch_err}")
+                raise RuntimeError(f"Failed to fetch SHA {commit_sha}: {fetch_err}") from fetch_err
+        return f"{commit_sha}..HEAD"
 
     def get_lock_version_from_branch(
         self,

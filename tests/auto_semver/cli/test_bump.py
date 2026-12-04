@@ -16,7 +16,7 @@ from pytest_mock import MockerFixture
 
 from auto_semver.adapters.git import GitOps
 from auto_semver.adapters.github.event import GitHubEvent
-from auto_semver.cli.bump import run
+from auto_semver.cli.bump import _resolve_target_branch, run
 from auto_semver.config import CommitGroupsConfig, Config, ConfigData, LockSyncConfig, ReleaseConfig
 from auto_semver.core.changelog.manager import ChangelogManager
 from auto_semver.core.semver import Version
@@ -229,3 +229,72 @@ def test_bump_stages_synced_lockfiles(
 
     add_calls = [call.args[0] for call in mock_gitops.add.call_args_list]
     assert any("uv.lock" in paths for paths in add_calls)
+
+
+class TestResolveTargetBranch:
+    """Stacked pull requests bump the trunk, not the parent branch."""
+
+    @pytest.mark.unit
+    def test_configured_base_skips_stack_lookup(self, mocker: MockerFixture) -> None:
+        """A base that is already an integration branch is used as-is."""
+        event = mocker.Mock()
+        event.get_target_branch_name.return_value = "dev"
+        config = mocker.Mock()
+        config.data.suffixes = {"dev": "-dev", "main": ""}
+        gitops = mocker.Mock()
+
+        branch = _resolve_target_branch(
+            event=event,
+            config=config,
+            gitops=gitops,
+            github_token="token",
+        )
+
+        assert branch == "dev"
+        gitops.get_stack_trunk.assert_not_called()
+
+    @pytest.mark.unit
+    def test_stack_parent_uses_trunk(self, mocker: MockerFixture) -> None:
+        """A stack parent outside suffixes resolves to the stack trunk."""
+        event = mocker.Mock()
+        event.get_target_branch_name.return_value = "stack/03-semver"
+        event.get_repository.return_value = "GuyErreich/PR-Clearance"
+        event.get_pull_request_number.return_value = 5
+        config = mocker.Mock()
+        config.data.suffixes = {"dev": "-dev", "staging": "-rc", "main": ""}
+        gitops = mocker.Mock()
+        gitops.get_stack_trunk.return_value = "dev"
+
+        branch = _resolve_target_branch(
+            event=event,
+            config=config,
+            gitops=gitops,
+            github_token="token",
+        )
+
+        assert branch == "dev"
+        gitops.get_stack_trunk.assert_called_once_with(
+            github_token="token",
+            repo_full_name="GuyErreich/PR-Clearance",
+            pull_number=5,
+        )
+
+    @pytest.mark.unit
+    def test_unknown_base_without_stack_raises(self, mocker: MockerFixture) -> None:
+        """An unconfigured base that is not stacked still fails."""
+        event = mocker.Mock()
+        event.get_target_branch_name.return_value = "feature/not-a-stack"
+        event.get_repository.return_value = "GuyErreich/PR-Clearance"
+        event.get_pull_request_number.return_value = 9
+        config = mocker.Mock()
+        config.data.suffixes = {"dev": "-dev"}
+        gitops = mocker.Mock()
+        gitops.get_stack_trunk.return_value = None
+
+        with pytest.raises(ValueError, match="not configured in suffixes"):
+            _resolve_target_branch(
+                event=event,
+                config=config,
+                gitops=gitops,
+                github_token="token",
+            )

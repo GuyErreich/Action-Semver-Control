@@ -162,6 +162,13 @@ class TestGitHubEventBranchAndCommitInfo:
         assert event.get_source_commit_sha() == "abc123head"
 
     @pytest.mark.unit
+    def test_get_pull_request_number(self, github_event: GitHubEventFixture) -> None:
+        """Test getting the pull request number."""
+        github_event.create(number=5)
+        event = GitHubEvent()
+
+        assert event.get_pull_request_number() == 5
+
     def test_get_target_branch_name(self, github_event: GitHubEventFixture) -> None:
         """Test getting target branch name."""
         github_event.create(target_branch="main")

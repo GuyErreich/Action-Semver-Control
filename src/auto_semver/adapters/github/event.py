@@ -116,6 +116,20 @@ class GitHubEvent:
 
         return str(self._get([_PULL_REQUEST_KEY, "head", "ref"]))
 
+    def get_pull_request_number(self) -> int:
+        """
+        Get the pull request number from the event data.
+
+        Returns:
+            int: The pull request number.
+
+        Raises:
+            RuntimeError: If the number is missing in the event data.
+
+        """
+
+        return int(self._get([_PULL_REQUEST_KEY, "number"]))
+
     def get_source_commit_sha(self) -> str:
         """
         Get the commit SHA of the source branch from the pull request event data.

@@ -434,6 +434,45 @@ class TestGitOps:
         mock_repo.iter_commits.assert_called_once_with("abc123..HEAD")
 
     @pytest.mark.unit
+    def test_get_recent_commits_without_baseline(self, mocker: MockerFixture) -> None:
+        """A missing baseline collects every commit on HEAD."""
+        mock_repo = mocker.MagicMock()
+        mock_commit = mocker.MagicMock()
+        mock_commit.message = "feat: first"
+        mock_repo.iter_commits.return_value = [mock_commit]
+        mocker.patch("auto_semver.adapters.git.local.Repo", return_value=mock_repo)
+
+        commits = GitOps().get_recent_commits(None)
+
+        assert commits == ["feat: first"]
+        mock_repo.git.rev_parse.assert_not_called()
+        mock_repo.iter_commits.assert_called_once_with("HEAD")
+
+    @pytest.mark.unit
+    def test_get_stack_trunk(self, mocker: MockerFixture) -> None:
+        """Stack lookup returns the trunk branch GitHub will merge into."""
+        mocker.patch("auto_semver.adapters.git.local.Repo", return_value=mocker.MagicMock())
+        requester = mocker.MagicMock()
+        requester.graphql_query.return_value = (
+            {},
+            {"data": {"repository": {"pullRequest": {"stack": {"baseRefName": "dev"}}}}},
+        )
+        client = mocker.MagicMock()
+        client.requester = requester
+        gitops = GitOps()
+        mocker.patch.object(gitops, "_github_client_for", return_value=client)
+
+        trunk = gitops.get_stack_trunk(
+            github_token="token",
+            repo_full_name="GuyErreich/PR-Clearance",
+            pull_number=5,
+        )
+
+        assert trunk == "dev"
+        _, variables = requester.graphql_query.call_args.args
+        assert variables == {"owner": "GuyErreich", "name": "PR-Clearance", "number": 5}
+
+    @pytest.mark.unit
     def test_get_lock_version_from_branch(self, mocker: MockerFixture) -> None:
         """Test getting the lock version from a specific branch."""
         # Create mock repo

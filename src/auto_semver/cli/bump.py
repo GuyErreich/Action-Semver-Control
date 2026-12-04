@@ -276,6 +276,53 @@ def _supersede_old_releases_in_single_mode(
         )
 
 
+def _resolve_target_branch(
+    *,
+    event: GitHubEvent,
+    config: Config,
+    gitops: GitOps,
+    github_token: str,
+) -> str:
+    """
+    Return the integration branch this merge should bump.
+
+    A stacked pull request reports its parent branch as ``base.ref``. GitHub still
+    runs the workflow because the stack trunk is a configured branch. When the
+    immediate base is not in ``suffixes``, use that trunk.
+
+    Args:
+        event: Pull request event.
+        config: Loaded auto-semver config.
+        gitops: Git operations handler.
+        github_token: Token used to read the stack.
+
+    Returns:
+        A branch name present in ``suffixes``.
+
+    Raises:
+        ValueError: If neither the immediate base nor the stack trunk is configured.
+    """
+    target_branch = event.get_target_branch_name()
+    if target_branch in config.data.suffixes:
+        return target_branch
+
+    trunk = gitops.get_stack_trunk(
+        github_token=github_token,
+        repo_full_name=event.get_repository(),
+        pull_number=event.get_pull_request_number(),
+    )
+    if trunk in config.data.suffixes:
+        logger.info(
+            "Pull request base '%s' is a stack parent; using stack trunk '%s'.",
+            target_branch,
+            trunk,
+        )
+        return trunk
+
+    logger.error(f"Target branch '{target_branch}' not found in suffixes configuration.")
+    raise ValueError(f"Target branch '{target_branch}' is not configured in suffixes.")
+
+
 def run(
     *,
     gitops: GitOps,
@@ -297,15 +344,16 @@ def run(
     summary = get_summary()
 
     current_branch: str = event.get_source_branch_name()
-    target_branch: str = event.get_target_branch_name()
+    target_branch: str = _resolve_target_branch(
+        event=event,
+        config=config,
+        gitops=gitops,
+        github_token=github_token,
+    )
     release_cfg = config.data.release
 
     repo_full_name: str = gitops.get_repository_name()
     summary.set("branches", f"{current_branch} -> {target_branch}")
-
-    if target_branch not in config.data.suffixes:
-        logger.error(f"Target branch '{target_branch}' not found in suffixes configuration.")
-        raise ValueError(f"Target branch '{target_branch}' is not configured in suffixes.")
 
     with log_group("Resolve version"):
         logger.info(f"Branch name: {current_branch}")
@@ -393,9 +441,12 @@ def run(
                     f"Skipping baseline check. Details: {e}"
                 )
 
-            latest_commit_sha = (
-                notes_base_sha or lockfile.target_base_sha or event.get_merged_commit_sha()
-            )
+            latest_commit_sha = notes_base_sha or lockfile.target_base_sha
+            if not latest_commit_sha:
+                logger.info(
+                    "No release baseline on %s; changelog includes the branch history.",
+                    target_branch,
+                )
 
             commit_messages = gitops.get_recent_commits(latest_commit_sha, config=config)
             changelog.update(
