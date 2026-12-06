@@ -33,34 +33,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__package__)
 
-_HTTP_NOT_FOUND = 404
-
 
 class GitReleasePr(GitOpsBase):
     """Release PR ownership and discovery."""
-
-    def github_release_exists(self, *, tag: str, github_token: str) -> bool:
-        """Return whether a GitHub Release exists for ``tag``.
-
-        Args:
-            tag: Tag name. GitHub uses that name as the release id.
-            github_token: Token used to query the GitHub API.
-
-        Returns:
-            True when the release exists. False when GitHub returns 404.
-
-        Raises:
-            GithubException: For API errors other than a missing release.
-        """
-        gh = self._github_client_for(github_token)
-        repo: Repository = gh.get_repo(full_name_or_id=self._repo_full_name)
-        try:
-            repo.get_release(tag)
-        except GithubException as err:
-            if err.status == _HTTP_NOT_FOUND:
-                return False
-            raise
-        return True
 
     def get_lock_at_ref(self, ref: str) -> SemverLock | None:
         """Load `.semver.lock` from a branch or tag ref."""
@@ -506,20 +481,38 @@ class GitReleasePr(GitOpsBase):
 
             raise
 
+    def _ensure_ref_exists(self, ref: str) -> None:
+        """Ensure ``ref`` resolves locally, fetching from origin when needed."""
+        try:
+            self.repo.git.rev_parse(ref)
+            return
+        except GitCommandError:
+            logger.warning("Ref %s not found locally. Attempting to fetch...", ref)
+        try:
+            self.repo.git.fetch("origin", ref, "--depth=1")
+            self.repo.git.rev_parse(ref)
+        except GitCommandError as fetch_err:
+            logger.error("Failed to fetch missing ref '%s': %s", ref, fetch_err)
+            raise RuntimeError(f"Failed to fetch ref {ref}: {fetch_err}") from fetch_err
+
     def get_recent_commits(
         self,
         commit_sha: str,
         *,
+        head: str = "HEAD",
         filter_release_commits: bool = True,
         config: Config | None = None,
     ) -> list[str]:
         """
-        Get commit messages between the specified commit SHA and HEAD.
+        Get commit messages between the specified base and head refs.
 
-        This method attempts to fetch the commit SHA from the remote if it doesn't exist locally.
+        This method attempts to fetch missing refs from the remote if they do not
+        exist locally.
 
         Args:
-            commit_sha (str): The base commit SHA to compare against HEAD.
+            commit_sha (str): The base commit SHA or tag to compare against.
+            head (str): The end of the range (default: ``HEAD``). Pass a tag when
+                rebuilding notes for a promotion channel.
             filter_release_commits (bool): If True, filters out release-related commits.
             config (Config): Configuration object to determine release commit patterns.
 
@@ -530,22 +523,14 @@ class GitReleasePr(GitOpsBase):
             RuntimeError: If the git command fails.
 
         """
+        logger.info("Fetching recent commits between %s and %s.", commit_sha, head)
 
-        logger.info(f"Fetching recent commits between {commit_sha} and HEAD.")
-
-        try:
-            # Check if SHA exists locally
-            self.repo.git.rev_parse(commit_sha)
-        except GitCommandError:
-            logger.warning(f"SHA {commit_sha} not found locally. Attempting to fetch...")
-            try:
-                self.repo.git.fetch("origin", commit_sha, "--depth=1")
-            except GitCommandError as fetch_err:
-                logger.error(f"Failed to fetch missing SHA '{commit_sha}': {fetch_err}")
-                raise RuntimeError(f"Failed to fetch SHA {commit_sha}: {fetch_err}") from fetch_err
+        self._ensure_ref_exists(commit_sha)
+        if head != "HEAD":
+            self._ensure_ref_exists(head)
 
         try:
-            commits: list[Commit] = list(self.repo.iter_commits(f"{commit_sha}..HEAD"))
+            commits: list[Commit] = list(self.repo.iter_commits(f"{commit_sha}..{head}"))
             messages: list[str] = [str(commit.message).strip() for commit in reversed(commits)]
 
             if filter_release_commits and config:
@@ -573,6 +558,36 @@ class GitReleasePr(GitOpsBase):
             logger.error(f"Failed to fetch recent commits: {err}")
 
             raise RuntimeError(f"Failed to fetch recent commits: {err}") from err
+
+    def latest_channel_tag(self, *, suffix: str, below: Version) -> Version | None:
+        """Return the highest local tag with ``suffix`` that is strictly below ``below``.
+
+        Args:
+            suffix: Channel suffix to match (``"-dev"``, ``"-rc"``, or ``""`` for
+                production). Compared against ``Version.suffix or ""``.
+            below: Exclusive upper bound. Only tags strictly less than this version
+                are considered.
+
+        Returns:
+            The highest matching tag version, or None when none exist.
+        """
+        raw_tags = self.repo.git.tag("--list")
+        best: Version | None = None
+        for line in raw_tags.splitlines():
+            name = line.strip()
+            if not name:
+                continue
+            try:
+                candidate = Version.parse(name)
+            except ValueError:
+                continue
+            if (candidate.suffix or "") != suffix:
+                continue
+            if not (candidate < below):
+                continue
+            if best is None or candidate > best:
+                best = candidate
+        return best
 
     def get_lock_version_from_branch(
         self,

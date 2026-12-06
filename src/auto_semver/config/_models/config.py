@@ -245,3 +245,43 @@ class ConfigData(BaseModel):
                 targets.append(rule.to_branch)
 
         return targets
+
+    def promotion_root(self, to_branch: str) -> str:
+        """Resolve the unpromoted root branch that feeds ``to_branch``.
+
+        Walks ``promotions`` backward from ``to_branch`` until a branch is found
+        that is never a promotion target. For example, ``main`` resolves through
+        ``staging`` to ``dev``.
+
+        Args:
+            to_branch: Destination branch whose root should be resolved.
+
+        Returns:
+            The root branch name (for example ``dev``).
+
+        Raises:
+            ValueError: If the promotion graph contains a cycle, or if
+                ``to_branch`` is not reachable through any promotion rule and is
+                itself a promotion target with no inbound path.
+        """
+        to_branches = {rule.to_branch for rule in self.promotions}
+        if to_branch not in to_branches:
+            return to_branch
+
+        inbound: dict[str, str] = {}
+        for rule in self.promotions:
+            if rule.to_branch not in inbound:
+                inbound[rule.to_branch] = rule.from_branch
+
+        current = to_branch
+        seen: set[str] = set()
+        while current in inbound:
+            if current in seen:
+                raise ValueError(
+                    f"Cycle detected in promotions while resolving root for '{to_branch}': "
+                    f"{' -> '.join([*seen, current])}"
+                )
+            seen.add(current)
+            current = inbound[current]
+
+        return current

@@ -434,6 +434,23 @@ class TestGitOps:
         mock_repo.iter_commits.assert_called_once_with("abc123..HEAD")
 
     @pytest.mark.unit
+    def test_get_recent_commits_between_tags(self, mocker: MockerFixture) -> None:
+        """get_recent_commits accepts an explicit head ref for channel rebuilds."""
+        mock_repo = mocker.MagicMock()
+        mock_commit = mocker.MagicMock()
+        mock_commit.message = "feat: stacked change"
+        mock_repo.iter_commits.return_value = [mock_commit]
+        mocker.patch("auto_semver.adapters.git.local.Repo", return_value=mock_repo)
+
+        gitops = GitOps()
+        commits = gitops.get_recent_commits(commit_sha="1.8.1-dev", head="1.15.0-dev")
+
+        assert commits == ["feat: stacked change"]
+        assert mock_repo.git.rev_parse.call_args_list[0].args == ("1.8.1-dev",)
+        assert mock_repo.git.rev_parse.call_args_list[1].args == ("1.15.0-dev",)
+        mock_repo.iter_commits.assert_called_once_with("1.8.1-dev..1.15.0-dev")
+
+    @pytest.mark.unit
     def test_get_lock_version_from_branch(self, mocker: MockerFixture) -> None:
         """Test getting the lock version from a specific branch."""
         # Create mock repo

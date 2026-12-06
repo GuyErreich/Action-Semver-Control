@@ -47,6 +47,19 @@ commit_groups:
 
 Only the commit/PR title line appears in release notes.
 
+## Release notes repeat or miss changes across channels
+
+Each channel owns its own notes range. The range is computed from **git tags**, not from whether a GitHub Release was published.
+
+| Channel | Notes cover |
+|---------|-------------|
+| `dev` bump | Commits since the previous finalized `dev` baseline |
+| Promotion to `staging` / `main` | Commits between the previous tag on that channel and the tag being promoted, resolved on the root branch (usually `dev`) |
+
+Example: promoting `1.15.0-rc` → `1.15.0` when the previous production tag is `1.8.1` rebuilds production notes from `1.8.1-dev..1.15.0-dev`. Auto-promoting `dev` → `staging` without a `dev` GitHub Release is supported; no separate `dev` publish step is required for correct notes.
+
+When `changelog.truncate` is `false`, or a root tag is missing, promotion falls back to renaming the existing changelog header.
+
 ## Multiple release PRs / stale `release/*` branches
 
 | Setting | Behavior |

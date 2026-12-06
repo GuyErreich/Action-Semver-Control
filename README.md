@@ -83,6 +83,8 @@ auto-semver --github-token <TOKEN> promote --from-branch dev --to-branch staging
 Options:
 - `--dry-run`: Validate the promotion without creating a PR.
 
+Promotion rebuilds that channel's release notes from git tags on the root branch (usually `dev`), covering everything since the previous tag on the destination channel. A GitHub Release on `dev` is not required — auto-promote to staging works the same way.
+
 ## Configuration (`auto_semver_config.yml`)
 
 ```yaml
