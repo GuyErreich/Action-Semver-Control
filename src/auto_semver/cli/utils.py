@@ -10,6 +10,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from git import GitCommandError
+
 from auto_semver.adapters.github import GitHubEvent
 from auto_semver.config import Config
 from auto_semver.config.constants import PR_HIDDEN_MARKER
@@ -33,6 +35,118 @@ def promotion_prefer_source_paths(config: Config) -> list[str]:
     return paths
 
 
+def _tag_exists(*, gitops: GitOps, tag: str) -> bool:
+    """Return whether ``tag`` resolves in the local repository."""
+    try:
+        gitops.repo.git.rev_parse(tag)
+    except GitCommandError:
+        return False
+    return True
+
+
+def _root_tag_for(*, version: Version, root_suffix: str) -> Version:
+    """Map a channel version onto the root-branch tag with the same numbers."""
+    return Version(
+        major=version.major,
+        minor=version.minor,
+        patch=version.patch,
+        suffix=root_suffix or None,
+    )
+
+
+def _channel_rebuild_range(
+    *,
+    config: Config,
+    gitops: GitOps,
+    target_branch: str,
+    source_version: str,
+    target_version: str,
+) -> tuple[str, str] | None:
+    """Resolve the root-tag range for a channel rebuild, or None to fall back."""
+    changelog_cfg = config.data.changelog
+    if not changelog_cfg or not changelog_cfg.file or not changelog_cfg.truncate:
+        if changelog_cfg and changelog_cfg.file and not changelog_cfg.truncate:
+            logger.info(
+                "Changelog truncate is false; keeping header rename for %s → %s",
+                source_version,
+                target_version,
+            )
+        return None
+
+    promoted = Version.parse(target_version)
+    channel_suffix = promoted.suffix or ""
+    previous = gitops.latest_channel_tag(suffix=channel_suffix, below=promoted)
+    if previous is None:
+        logger.info(
+            "No previous %s channel tag below %s; keeping header rename",
+            channel_suffix or "production",
+            target_version,
+        )
+        return None
+
+    try:
+        root_branch = config.data.promotion_root(target_branch)
+    except ValueError as err:
+        logger.warning("Could not resolve promotion root for %s: %s", target_branch, err)
+        return None
+
+    root_suffix = config.data.suffixes.get(root_branch, "")
+    previous_tag = str(_root_tag_for(version=previous, root_suffix=root_suffix))
+    promoted_tag = str(_root_tag_for(version=promoted, root_suffix=root_suffix))
+    for tag in (previous_tag, promoted_tag):
+        if not _tag_exists(gitops=gitops, tag=tag):
+            logger.warning(
+                "Root tag %s is missing; keeping header rename for %s",
+                tag,
+                target_version,
+            )
+            return None
+
+    logger.info(
+        "Rebuilding %s notes from %s..%s (previous channel tag %s)",
+        target_version,
+        previous_tag,
+        promoted_tag,
+        previous,
+    )
+    return previous_tag, promoted_tag
+
+
+def _rebuild_channel_changelog(
+    *,
+    config: Config,
+    gitops: GitOps,
+    target_branch: str,
+    source_version: str,
+    target_version: str,
+) -> bool:
+    """Rebuild the changelog for a promotion target from the root-tag range.
+
+    Returns:
+        True when the changelog was rebuilt. False when a fallback condition
+        applies and the caller should rename the header instead.
+    """
+    tag_range = _channel_rebuild_range(
+        config=config,
+        gitops=gitops,
+        target_branch=target_branch,
+        source_version=source_version,
+        target_version=target_version,
+    )
+    if tag_range is None:
+        return False
+
+    previous_tag, promoted_tag = tag_range
+    messages = gitops.get_recent_commits(previous_tag, head=promoted_tag, config=config)
+    manager = ChangelogManager.from_config(config)
+    manager.update(
+        version=target_version,
+        messages=messages,
+        commit_groups=config.data.commit_groups.groups,
+    )
+    return True
+
+
 def apply_promotion_metadata(
     *,
     config: Config,
@@ -42,6 +156,7 @@ def apply_promotion_metadata(
     target_branch: str,
     merge_sha: str,
     repo_root: Path,
+    gitops: GitOps,
     sync_locks: bool = True,
 ) -> None:
     """Rewrite changelog, version files, and lock for a promoted target branch."""
@@ -55,10 +170,20 @@ def apply_promotion_metadata(
 
     if config.data.changelog and config.data.changelog.file:
         try:
-            manager = ChangelogManager.from_config(config)
-            manager.update_version_in_header(old_version=source_version, new_version=target_version)
+            rebuilt = _rebuild_channel_changelog(
+                config=config,
+                gitops=gitops,
+                target_branch=target_branch,
+                source_version=source_version,
+                target_version=target_version,
+            )
+            if not rebuilt:
+                manager = ChangelogManager.from_config(config)
+                manager.update_version_in_header(
+                    old_version=source_version, new_version=target_version
+                )
         except Exception as err:
-            logger.warning("Failed to update changelog header during promotion: %s", err)
+            logger.warning("Failed to update changelog during promotion: %s", err)
 
     promoted = Version.parse(target_version)
     for file_path in config.data.version_files:
@@ -107,6 +232,7 @@ def build_promotion_metadata_hook(
             target_branch=target_branch,
             merge_sha=gitops.repo.head.commit.hexsha,
             repo_root=Path(gitops.repo.working_tree_dir or "."),
+            gitops=gitops,
             sync_locks=sync_locks,
         )
 
